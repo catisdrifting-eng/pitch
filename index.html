@@ -49,9 +49,9 @@ h1{font-size:20px;margin:0;font-weight:800;letter-spacing:-.01em}
 .ctl label,.form label{display:grid;gap:4px;font-size:13px;color:var(--mute)}
 .ctl .chk{display:flex;align-items:center;gap:8px;min-height:44px;color:var(--ink);font-size:15px}
 .chk input{width:20px;height:20px;margin:0;accent-color:var(--ok)}
-select,button,input[type=file],input[type=text]{font:inherit;font-size:16px;min-height:44px;border-radius:12px;border:1px solid var(--line);background:var(--panel);color:var(--ink);padding:0 12px}
+select,button,input[type=file],input[type=text],input[type=password]{font:inherit;font-size:16px;min-height:44px;border-radius:12px;border:1px solid var(--line);background:var(--panel);color:var(--ink);padding:0 12px}
 input[type=file]{width:100%;padding:8px}
-input[type=text]{width:100%;background:var(--bg)}
+input[type=text],input[type=password]{width:100%;background:var(--bg)}
 button{cursor:pointer;font-weight:600}
 button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid var(--tg);outline-offset:2px}
 button:disabled{opacity:.4;cursor:default}
@@ -170,6 +170,16 @@ audio{width:100%;margin-top:10px}
       <label>반주 MR (선택)<input type="file" id="mrFile" accept="audio/*,video/*"></label>
       <p id="draftInfo"></p>
       <div class="row"><button id="saveSong" class="primary" disabled>저장</button><button id="delSong">지금 노래 삭제</button></div>
+    </div>
+  </details>
+
+  <details class="song" id="srvBox">
+    <summary>노래 서버 연결</summary>
+    <p>비공개 저장소 pitch-songs에 올린 노래를 불러와요. 읽기 전용 열쇠(GitHub 토큰)는 이 기기에만 저장되고, 한 번 받은 노래는 기기에 보관돼서 다음부터 바로 열려요.</p>
+    <div class="form">
+      <label>GitHub 토큰<input type="password" id="tok" autocomplete="off" placeholder="github_pat_로 시작하는 열쇠"></label>
+      <div class="row"><button id="tokSave" class="primary">연결</button><button id="tokDel">연결 해제</button></div>
+      <p id="srvInfo"></p>
     </div>
   </details>
 
@@ -524,18 +534,23 @@ function loadSong(id){
   if(songPlaying)pause();
   const rec=songs.find(s=>s.id===id)||songs[0];
   if(sg?.url)URL.revokeObjectURL(sg.url);
-  let lo=127,hi=0,end=0;for(const n of rec.notes){lo=Math.min(lo,n.m);hi=Math.max(hi,n.m);end=Math.max(end,n.t+n.d)}
+  let end=0;for(const n of rec.notes)end=Math.max(end,n.t+n.d);
+  const ps=rec.notes.map(n=>n.m).sort((a,b)=>a-b),lo=ps[Math.floor(ps.length*0.02)],hi=ps[Math.ceil(ps.length*0.98)-1];
   sg={...rec,lo,hi,end,dur:end+1.5,url:rec.mr?URL.createObjectURL(new Blob([rec.mr],{type:rec.mrType||'audio/mpeg'})):null};
   if(sg.url){aud2.src=sg.url;aud2.load()}else{aud2.removeAttribute('src');aud2.load()}
-  S.song=sg.id;save();$('song').value=sg.id;$('delSong').disabled=!!sg.demo;
+  S.song=sg.id;save();$('song').value=sg.id;$('delSong').disabled=!!(sg.demo||sg.remote);
   pausedT=0;resetScore(0);showOff();updPos();showBest(false);
   if(S.tab==='song')$('hint').textContent=sg.url?'네모 = 원곡 · 선 = 내 목소리':'네모 = 원곡 · 반주 없음';
   redraw();
 }
 aud2.addEventListener('loadedmetadata',()=>{if(sg?.url&&isFinite(aud2.duration)){sg.dur=Math.max(aud2.duration,sg.end+0.5);updPos()}});
 aud2.addEventListener('ended',()=>{if(songPlaying)finish()});
-function renderList(){$('song').innerHTML=songs.map(s=>`<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('');if(sg)$('song').value=sg.id}
-$('song').onchange=e=>loadSong(e.target.value);
+function renderList(){
+  const opt=s=>`<option value="${esc(s.id)}">${esc(s.name)}</option>`,r=songs.filter(s=>s.remote),l=songs.filter(s=>!s.remote);
+  $('song').innerHTML=l.map(opt).join('')+(r.length?`<optgroup label="노래 서버">${r.map(opt).join('')}</optgroup>`:'');
+  if(sg)$('song').value=sg.id;
+}
+$('song').onchange=e=>choose(e.target.value);
 $('play').onclick=()=>songPlaying?pause():play();
 $('rew').onclick=()=>seekTo(0);
 $('pos').oninput=e=>seekTo(+e.target.value);
@@ -644,7 +659,7 @@ $('saveSong').onclick=async()=>{
   if(!draft.notes)return;
   const rec={id:'s'+Date.now(),name:($('sName').value.trim()||draft.refName||'새 노래').slice(0,60),notes:draft.notes,mr:draft.mr,mrType:draft.mrType,created:Date.now()};
   try{await dbReq('readwrite',s=>s.put(rec));msg('')}catch(err){msg('이 기기에 저장하지 못했어요. 페이지를 닫기 전까지만 쓸 수 있어요.')}
-  songs.push(rec);renderList();loadSong(rec.id);
+  locals.push(rec);songs.push(rec);renderList();loadSong(rec.id);
   draft={notes:null,cands:null,mr:null,mrType:'',refName:''};
   for(const i of['sName','refFile','mrFile'])$(i).value='';$('trkL').hidden=true;$('saveSong').disabled=true;dInfo('');$('addBox').open=false;
 };
@@ -653,8 +668,56 @@ $('delSong').onclick=async()=>{
   if(!sg||sg.demo)return;
   if(Date.now()-delArm>3000){delArm=Date.now();$('delSong').textContent='한 번 더 누르면 삭제';setTimeout(()=>{$('delSong').textContent='지금 노래 삭제'},3000);return}
   const id=sg.id;try{await dbReq('readwrite',s=>s.delete(id))}catch(e){}
-  songs=songs.filter(s=>s.id!==id);delete offs[id];delete bests[id];store('pitchOffs',offs);store('pitchBests',bests);
+  songs=songs.filter(s=>s.id!==id);locals=locals.filter(s=>s.id!==id);delete offs[id];delete bests[id];store('pitchOffs',offs);store('pitchBests',bests);
   $('delSong').textContent='지금 노래 삭제';renderList();loadSong('demo');
+};
+
+/* ---------- private song server (GitHub, read-only token) ---------- */
+const REPO='catisdrifting-eng/pitch-songs';
+let token=load('pitchToken',''),locals=[],remote=[];const cache=new Map();
+async function gh(path,json){
+  const r=await fetch(`https://api.github.com/repos/${REPO}/contents/${path.split('/').map(encodeURIComponent).join('/')}`,
+    {headers:{Authorization:'Bearer '+token,Accept:'application/vnd.github.raw+json'}});
+  if(!r.ok)throw r.status;return json?r.json():r.arrayBuffer();
+}
+function mergeRemote(){
+  const list=remote.length?remote.map(e=>{const c=cache.get(e.id);return c&&c.v===e.v?c:e}):[...cache.values()];
+  songs=[DEMO,...locals,...list];renderList();
+}
+async function syncServer(){
+  const info=$('srvInfo');info.textContent='노래 목록 받는 중…';
+  try{
+    const idx=await gh('index.json',true);
+    remote=(idx.songs||[]).map(s=>({id:'gh:'+s.id,name:`${s.artist} - ${s.title}`,v:s.v,remote:true,notesPath:s.notes,mrPath:s.mr,mrType:s.mrType||'audio/mpeg'}));
+    info.textContent=`연결됨 · 노래 ${remote.length}곡`;
+  }catch(e){
+    remote=[];
+    info.textContent=e===401||e===403?'열쇠가 맞지 않거나 이 저장소를 읽을 권한이 없어요.':e===404?'저장소나 노래 목록을 찾지 못했어요.':'연결하지 못했어요. 인터넷 연결을 확인해 주세요.';
+  }
+  mergeRemote();
+}
+async function choose(id){
+  const rec=songs.find(s=>s.id===id);
+  if(!rec)return;
+  if(!rec.remote||rec.notes){loadSong(id);return}
+  if(!token){msg('노래 서버에 연결해야 받을 수 있어요.');if(sg)$('song').value=sg.id;return}
+  if(songPlaying)pause();
+  msg('');$('hint').textContent='노래 받는 중…';
+  try{
+    const[nj,mr]=await Promise.all([gh(rec.notesPath,true),gh(rec.mrPath,false)]);
+    const full={...rec,notes:nj.notes,mr,created:Date.now()};
+    try{await dbReq('readwrite',s=>s.put(full))}catch(e){}
+    cache.set(id,full);songs=songs.map(s=>s.id===id?full:s);loadSong(id);
+  }catch(e){
+    msg(e===401||e===403?'열쇠가 맞지 않아 노래를 받지 못했어요.':'노래를 받지 못했어요. 인터넷 연결을 확인해 주세요.');
+    if(sg){$('song').value=sg.id;$('hint').textContent=sg.url?'네모 = 원곡 · 선 = 내 목소리':'네모 = 원곡 · 반주 없음'}
+  }
+}
+$('tokSave').onclick=()=>{const v=$('tok').value.trim();if(!v){$('srvInfo').textContent='열쇠를 붙여 넣어 주세요.';return}token=v;store('pitchToken',token);$('tok').value='';syncServer()};
+$('tokDel').onclick=async()=>{
+  token='';store('pitchToken','');remote=[];
+  for(const id of cache.keys())try{await dbReq('readwrite',s=>s.delete(id))}catch(e){}
+  cache.clear();if(sg?.remote)loadSong('demo');mergeRemote();$('srvInfo').textContent='연결 해제됨 · 받아 둔 노래도 지웠어요';
 };
 
 /* ---------- tabs & settings ---------- */
@@ -676,9 +739,18 @@ $('tol').onchange=e=>setTol(e.target.value);$('tol2').onchange=e=>setTol(e.targe
 
 const want=S.song;
 renderList();loadSong('demo');setTab(S.tab);syncFree();
-if(window.indexedDB)dbReq('readonly',s=>s.getAll()).then(list=>{
-  songs=[DEMO,...(list||[]).sort((a,b)=>a.created-b.created)];renderList();if(want!=='demo'&&songs.some(s=>s.id===want))loadSong(want);
-}).catch(()=>{});
+const startup=async()=>{
+  if(window.indexedDB)try{
+    const list=(await dbReq('readonly',s=>s.getAll()))||[];
+    locals=list.filter(r=>!r.remote).sort((a,b)=>a.created-b.created);
+    for(const r of list)if(r.remote)cache.set(r.id,r);
+  }catch(e){}
+  songs=[DEMO,...locals,...cache.values()];renderList();
+  if(want!=='demo'&&songs.some(s=>s.id===want))choose(want);
+  if(token)await syncServer();else $('srvInfo').textContent=cache.size?'연결 안 됨 · 받아 둔 노래만 보여요':'연결 안 됨';
+  if(want!=='demo'&&sg?.id!==want&&songs.some(s=>s.id===want))choose(want);
+};
+startup();
 }
 </script>
 </body>
